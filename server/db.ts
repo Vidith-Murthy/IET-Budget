@@ -1,8 +1,8 @@
 import { eq } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/mysql2";
 import mysql from "mysql2/promise";
-import { InsertUser, users } from "../drizzle/schema";
-import { ENV } from './_core/env';
+import { InsertUser, users } from "../drizzle/schema.js";
+import { ENV } from './_core/env.js';
 
 // The managed database closes a connection after about 340 seconds without
 // traffic, and TCP keep-alive does not prevent it. Keep this pool when changing

@@ -1,9 +1,9 @@
 import express, { type Express } from "express";
 import { createExpressMiddleware } from "@trpc/server/adapters/express";
-import { registerIetRoutes } from "./iet";
-import { publicPlatformScript } from "./publicConfig";
-import { appRouter } from "../routers";
-import { createContext } from "./context";
+import { registerIetRoutes } from "./iet.js";
+import { publicPlatformScript } from "./publicConfig.js";
+import { appRouter } from "../routers.js";
+import { createContext } from "./context.js";
 
 export function configureApp(app: Express) {
   app.use(express.json({ limit: "50mb" }));
