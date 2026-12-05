@@ -27,7 +27,7 @@ For the hosted Webdev project, configure `NEON_DATABASE_URL` as a server-side pr
 
 ## Deploying on Vercel
 
-The root `index.ts` exports the Express application for Vercel Functions. The Vite build writes static assets to the root `public/` directory, which Vercel serves through its CDN. The `public/` directory is generated during the build and should not be committed.
+The root `index.ts` exports the Express application for Vercel Functions. The Vite build writes static assets to the root `public/` directory, which Vercel serves through its CDN. The `vercel.json` rewrite maps `/` to the generated `index.html`; API requests continue to the Express function. The `public/` directory is generated during the build and should not be committed.
 
 1. Push the project to a Git provider and import it in Vercel, using the repository root as the project root.
 2. Select the **Express** framework preset. Use `pnpm build` as the build command; leave the output directory unset so Vercel can deploy the Express function and the generated `public/` assets together.
