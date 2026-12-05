@@ -180,7 +180,7 @@ export default function Home() {
           <footer className="page-footer"><span><span className="live-dot" /> Data synced {dashboardLoading ? "· syncing…" : "· just now"}</span><span>IET NITK <i>·</i> Finance workspace <i>·</i> FY 2026–27</span></footer>
         </div>
       </main>
-      {eventModal !== false && <EventModal event={eventModal || undefined} sigs={overview.sigs} busy={busy} onClose={() => setEventModal(false)} onSave={saveEvent} />}
+      {eventModal !== false && <EventModal event={eventModal || undefined} defaultSig={page === "Events" && sigFilter !== "all" ? sigFilter : "Cipher"} sigs={overview.sigs} busy={busy} onClose={() => setEventModal(false)} onSave={saveEvent} />}
       {budgetModal && <BudgetModal data={overview} busy={busy} onClose={() => setBudgetModal(false)} onSave={saveBudgets} />}
       {toast && <div className="toast-message"><CircleCheck size={17} />{toast}</div>}
     </div>
@@ -264,9 +264,9 @@ function ApprovalsPage({ events, isAdmin, onStatus, onEdit }: { events: Event[];
 type EventInput = { id?: string; name: string; sig: Sig; date: string; venue: string; budget: number; splits: Split[] };
 type SplitDraft = { id: string; category: string; amount: string; spent: string };
 const newSplitId = () => `${Date.now()}-${Math.random()}`;
-function EventModal({ event, sigs, busy, onClose, onSave }: { event?: Event; sigs: SigBudget[]; busy: boolean; onClose: () => void; onSave: (input: EventInput) => Promise<void> }) {
+function EventModal({ event, defaultSig, sigs, busy, onClose, onSave }: { event?: Event; defaultSig: Sig; sigs: SigBudget[]; busy: boolean; onClose: () => void; onSave: (input: EventInput) => Promise<void> }) {
   const [name, setName] = useState(event?.name || "");
-  const [sig, setSig] = useState<Sig>(event?.sig || "Cipher");
+  const [sig, setSig] = useState<Sig>(event?.sig || defaultSig);
   const [date, setDate] = useState(event?.date || "");
   const [venue, setVenue] = useState(event?.venue || "");
   const [budget, setBudget] = useState(event?.budget ? String(event.budget) : "");
