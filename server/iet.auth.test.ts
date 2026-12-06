@@ -29,11 +29,28 @@ vi.mock("pg", () => {
         }
         return { rows: [], rowCount: 0 };
       }
+      if (statement.includes("FROM iet_accounts") && statement.includes("ORDER BY CASE role")) {
+        return { rows: Array.from(accounts.values()).map(account => ({
+          username: account.username,
+          role: account.role,
+          sig: account.sig,
+          createdAt: account.created_at,
+        })), rowCount: accounts.size };
+      }
+      if (statement.includes("UPDATE iet_accounts SET password_hash = $1")) {
+        const account = accounts.get(String(values[2]));
+        if (!account) return { rows: [], rowCount: 0 };
+        account.password_hash = String(values[0]);
+        account.password_salt = String(values[1]);
+        account.session_version = String(Number(account.session_version || 0) + 1);
+        return { rows: [{ username: account.username }], rowCount: 1 };
+      }
       if (statement.includes("FROM iet_accounts WHERE username")) {
         const account = accounts.get(String(values[0]));
         if (!account) return { rows: [], rowCount: 0 };
-        if (statement.includes("password_hash AS")) return { rows: [{ ...account, hash: account.password_hash, salt: account.password_salt }], rowCount: 1 };
-        return { rows: [{ role: account.role, sig: account.sig }], rowCount: 1 };
+        if (statement.includes("password_hash AS")) return { rows: [{ ...account, hash: account.password_hash, salt: account.password_salt, sessionVersion: account.session_version }], rowCount: 1 };
+        if (statement.startsWith("SELECT username FROM")) return { rows: [{ username: account.username }], rowCount: 1 };
+        return { rows: [{ role: account.role, sig: account.sig, sessionVersion: account.session_version }], rowCount: 1 };
       }
       return { rows: [], rowCount: 1 };
     }
@@ -76,6 +93,8 @@ function addAccount(username: string, password: string, role: string, sig: strin
     password_salt: salt,
     role,
     sig,
+    session_version: "0",
+    created_at: "2026-12-01T00:00:00.000Z",
   });
 }
 
@@ -122,6 +141,8 @@ describe("IET workspace authentication", () => {
         body: JSON.stringify({}),
       });
       expect(writeAttempt.status).toBe(403);
+      const accountList = await fetch(`${baseUrl}/api/iet/accounts`, { headers: { Cookie: cookie! } });
+      expect(accountList.status).toBe(403);
     } finally {
       await closeServer(server);
     }
@@ -216,6 +237,57 @@ describe("IET workspace authentication", () => {
       });
 
       expect(status.status).toBe(409);
+    } finally {
+      await closeServer(server);
+    }
+  });
+
+  it("lets administrators reset passwords without exposing stored hashes and revokes existing sessions", async () => {
+    addAccount("budget-admin", "test-admin-password", "admin");
+    addAccount("cipher-team", "test-cipher-password", "sig", "Cipher");
+    const { server, baseUrl } = await startTestServer();
+    try {
+      const adminLogin = await fetch(`${baseUrl}/api/iet/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: baseUrl },
+        body: JSON.stringify({ username: "budget-admin", password: "test-admin-password" }),
+      });
+      const adminCookie = adminLogin.headers.get("set-cookie")?.split(";")[0];
+      const sigLogin = await fetch(`${baseUrl}/api/iet/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: baseUrl },
+        body: JSON.stringify({ username: "cipher-team", password: "test-cipher-password" }),
+      });
+      const sigCookie = sigLogin.headers.get("set-cookie")?.split(";")[0];
+
+      const accountsResponse = await fetch(`${baseUrl}/api/iet/accounts`, { headers: { Cookie: adminCookie! } });
+      const accountsBody = await accountsResponse.json();
+      expect(accountsResponse.status).toBe(200);
+      expect(accountsBody.accounts).toHaveLength(2);
+      expect(JSON.stringify(accountsBody)).not.toContain("password_hash");
+
+      const reset = await fetch(`${baseUrl}/api/iet/accounts/cipher-team/password`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json", Origin: baseUrl, Cookie: adminCookie! },
+        body: JSON.stringify({ password: "a-new-secure-cipher-password" }),
+      });
+      expect(reset.status).toBe(200);
+      expect((await reset.json()).requiresLogin).toBe(false);
+
+      const oldSession = await fetch(`${baseUrl}/api/iet/auth/me`, { headers: { Cookie: sigCookie! } });
+      expect(oldSession.status).toBe(401);
+      const oldPasswordLogin = await fetch(`${baseUrl}/api/iet/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: baseUrl },
+        body: JSON.stringify({ username: "cipher-team", password: "test-cipher-password" }),
+      });
+      expect(oldPasswordLogin.status).toBe(401);
+      const newPasswordLogin = await fetch(`${baseUrl}/api/iet/auth/login`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Origin: baseUrl },
+        body: JSON.stringify({ username: "cipher-team", password: "a-new-secure-cipher-password" }),
+      });
+      expect(newPasswordLogin.status).toBe(200);
     } finally {
       await closeServer(server);
     }

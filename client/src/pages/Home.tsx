@@ -4,11 +4,12 @@ import {
   ChartNoAxesCombined, Check, ChevronDown, CircleCheck, CircleDollarSign, Clock3,
   Command, Download, FileText, Filter, LayoutDashboard, LoaderCircle, LogOut,
   Menu, MoreHorizontal, Pencil, Plus, Search, Settings2, ShieldCheck, Sparkles,
-  WalletCards, X, Landmark, Building2, LockKeyhole, RotateCw,
+  WalletCards, X, Landmark, Building2, LockKeyhole, RotateCw, KeyRound,
   UserRound,
 } from "lucide-react";
 
 type User = { username: string; name: string; role: "admin" | "viewer" | "sig"; sig?: Sig };
+type Account = { username: string; role: "admin" | "viewer" | "sig"; sig: Sig | null; createdAt: string };
 type Status = "approved" | "processing" | "received";
 type Sig = "Cipher" | "Rovisp" | "Torsion" | "Venture";
 type Split = { category: string; amount: number; spent: number };
@@ -16,7 +17,7 @@ type Event = { id: string; name: string; sig: Sig; date: string; venue: string; 
 type SigBudget = { name: Sig; allocated: number; plannedBudget: number; spent: number; received: number; events: number };
 type Overview = { totalBudget: number; sampleData: boolean; sigs: SigBudget[]; events: Event[]; categories: string[]; refreshedAt: string };
 type AuthConfig = { loginEnabled: boolean };
-type Page = "Overview" | "SIG budgets" | "Events" | "Approvals";
+type Page = "Overview" | "SIG budgets" | "Events" | "Approvals" | "Accounts";
 const COLORS: Record<Sig, string> = { Cipher: "#60a5fa", Rovisp: "#a78bfa", Torsion: "#fbbf24", Venture: "#34d399" };
 const STATUS_LABEL: Record<Status, string> = { approved: "Event Approved", processing: "Bills submitted", received: "Reimbursed" };
 const money = (amount: number, compact = false) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", maximumFractionDigits: 0, notation: compact && amount >= 100000 ? "compact" : "standard" }).format(amount);
@@ -169,6 +170,7 @@ export default function Home() {
           <NavItem icon={<ChartNoAxesCombined size={17} />} label="SIG budgets" active={page === "SIG budgets"} onClick={() => { setPage("SIG budgets"); setSidebarOpen(false); }} />
           <NavItem icon={<CalendarDays size={17} />} label="Events" active={page === "Events"} onClick={() => { setSigFilter("all"); setPage("Events"); setSidebarOpen(false); }} count={overview.events.length} />
           <NavItem icon={<BadgeCheck size={17} />} label="Approvals" active={page === "Approvals"} onClick={() => { setPage("Approvals"); setSidebarOpen(false); }} count={overview.events.filter(item => item.approvalStatus === "pending").length} />
+          {isAdmin && <NavItem icon={<KeyRound size={17} />} label="Accounts" active={page === "Accounts"} onClick={() => { setPage("Accounts"); setSidebarOpen(false); }} />}
         </nav>
         <div className="nav-section-label sig-nav-label">STUDENT INTEREST GROUPS <button className="tiny-more" aria-label="SIG options"><MoreHorizontal size={16} /></button></div>
         <div className="sig-nav-list">{overview.sigs.map(sig => <button key={sig.name} className={`sig-nav-item ${page === "Events" && sigFilter === sig.name ? "sig-nav-active" : ""}`} onClick={() => { setSigFilter(sig.name); setStatusFilter("all"); setSearch(""); setPage("Events"); setSidebarOpen(false); }}><span className="sig-dot" style={{ background: COLORS[sig.name] }} />{sig.name}<span className="sig-nav-value">{money(sig.allocated, true)}</span></button>)}</div>
@@ -184,6 +186,11 @@ export default function Home() {
           {page === "SIG budgets" && <SigPage data={overview} plannedBudget={plannedBudget} isAdmin={isAdmin} onEdit={() => setBudgetModal(true)} onCreate={() => setEventModal(null)} onFilter={sig => { setSigFilter(sig); setPage("Events"); }} />}
           {page === "Events" && <EventsPage events={filteredEvents} allCount={sigFilter === "all" ? overview.events.length : overview.events.filter(event => event.sig === sigFilter).length} search={search} setSearch={setSearch} statusFilter={statusFilter} setStatusFilter={setStatusFilter} sigFilter={sigFilter} setSigFilter={setSigFilter} user={user} isAdmin={isAdmin} onCreate={() => setEventModal(null)} onEdit={event => setEventModal(event)} onStatus={setStatus} onDelete={deleteEvent} onExport={exportCsv} onClear={() => { setSearch(""); setStatusFilter("all"); setSigFilter("all"); }} />}
           {page === "Approvals" && <ApprovalsPage events={overview.events} isAdmin={isAdmin} onStatus={setStatus} onApproval={setApproval} onEdit={event => setEventModal(event)} />}
+          {page === "Accounts" && isAdmin && <AccountsPage currentUsername={user.username} onPasswordReset={(username, requiresLogin) => {
+            if (requiresLogin) {
+              setUser(null); setOverview(null); setPage("Overview"); setLoginError("Your password was reset. Sign in with the new password.");
+            } else setToast(`Password reset for ${username}.`);
+          }} />}
           <footer className="page-footer"><span><span className="live-dot" /> Data synced {dashboardLoading ? "· syncing…" : "· just now"}</span><span>IET NITK <i>·</i> Finance workspace <i>·</i> FY 2026–27</span></footer>
         </div>
       </main>
@@ -219,6 +226,85 @@ function NavItem({ icon, label, active, onClick, count }: { icon: React.ReactNod
 function PageHeading({ eyebrow, title, description, actions }: { eyebrow: string; title: string; description: string; actions?: React.ReactNode }) {
   return <div className="page-heading"><div><div className="eyebrow">{eyebrow}</div><h1>{title}</h1><p>{description}</p></div>{actions && <div className="heading-actions">{actions}</div>}</div>;
 }
+
+function AccountsPage({ currentUsername, onPasswordReset }: { currentUsername: string; onPasswordReset: (username: string, requiresLogin: boolean) => void }) {
+  const [accounts, setAccounts] = useState<Account[]>([]);
+  const [selectedAccount, setSelectedAccount] = useState<Account | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    api<{ accounts: Account[] }>("/api/iet/accounts")
+      .then(result => { if (active) setAccounts(result.accounts); })
+      .catch(loadError => { if (active) setError(loadError instanceof Error ? loadError.message : "Account list could not be loaded."); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, []);
+
+  async function resetPassword(username: string, password: string) {
+    setBusy(true);
+    try {
+      const result = await api<{ username: string; requiresLogin: boolean }>(`/api/iet/accounts/${encodeURIComponent(username)}/password`, {
+        method: "PATCH",
+        body: JSON.stringify({ password }),
+      });
+      setSelectedAccount(null);
+      onPasswordReset(result.username, result.requiresLogin);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return <>
+    <PageHeading eyebrow="ADMINISTRATION" title="Account access" description="Review account roles and set new passwords. Existing passwords are never displayed." />
+    <section className="panel account-panel">
+      <div className="panel-head"><div><div className="eyebrow">REGISTERED USERS</div><h2>Accounts</h2><p>Resetting a password signs that account out of its current sessions.</p></div><KeyRound className="muted-icon" size={18} /></div>
+      {error && <div className="inline-error"><span>{error}</span></div>}
+      {loading ? <div className="group-empty">Loading accounts…</div> : <div className="table-scroll"><table className="data-table"><thead><tr><th>USERNAME</th><th>ROLE</th><th>SIG</th><th>CREATED</th><th /></tr></thead><tbody>
+        {accounts.map(account => <tr key={account.username}>
+          <td><b>{account.username}</b>{account.username === currentUsername && <small className="account-you-tag">YOU</small>}</td>
+          <td>{account.role === "admin" ? "Administrator" : account.role === "viewer" ? "Read-only viewer" : "SIG account"}</td>
+          <td>{account.sig || "—"}</td>
+          <td>{new Date(account.createdAt).toLocaleDateString()}</td>
+          <td><button className="secondary-button account-reset-button" onClick={() => setSelectedAccount(account)}><KeyRound size={14} /> Reset password</button></td>
+        </tr>)}
+        {!accounts.length && <tr><td colSpan={5} className="empty-row">No accounts were found.</td></tr>}
+      </tbody></table></div>}
+    </section>
+    {selectedAccount && <PasswordResetModal account={selectedAccount} busy={busy} onClose={() => setSelectedAccount(null)} onSave={resetPassword} />}
+  </>;
+}
+
+function PasswordResetModal({ account, busy, onClose, onSave }: { account: Account; busy: boolean; onClose: () => void; onSave: (username: string, password: string) => Promise<void> }) {
+  const [password, setPassword] = useState("");
+  const [confirmation, setConfirmation] = useState("");
+  const [error, setError] = useState("");
+
+  async function submit(event: React.FormEvent) {
+    event.preventDefault();
+    setError("");
+    if (password.length < 12 || password.length > 256) { setError("New passwords must be 12–256 characters."); return; }
+    if (password !== confirmation) { setError("The passwords do not match."); return; }
+    try { await onSave(account.username, password); }
+    catch (saveError) { setError(saveError instanceof Error ? saveError.message : "Password could not be reset."); }
+  }
+
+  return <div className="modal-backdrop" onMouseDown={event => { if (event.target === event.currentTarget && !busy) onClose(); }}>
+    <form className="modal-card password-reset-modal" onSubmit={submit}>
+      <div className="modal-header"><div><div className="eyebrow">ACCOUNT SECURITY</div><h2>Reset password</h2></div><button className="icon-btn" type="button" onClick={onClose} aria-label="Close" disabled={busy}><X size={18} /></button></div>
+      <p className="modal-description">Set a new password for <b>{account.username}</b>. The previous password cannot be viewed or recovered.</p>
+      <div className="form-grid">
+        <label className="field-full">New password<input type="password" autoComplete="new-password" value={password} onChange={event => setPassword(event.target.value)} minLength={12} maxLength={256} required /></label>
+        <label className="field-full">Confirm new password<input type="password" autoComplete="new-password" value={confirmation} onChange={event => setConfirmation(event.target.value)} minLength={12} maxLength={256} required /></label>
+      </div>
+      {error && <div className="modal-error">{error}</div>}
+      <div className="modal-actions"><button className="secondary-button" type="button" onClick={onClose} disabled={busy}>Cancel</button><button className="primary-button" type="submit" disabled={busy}>{busy ? <LoaderCircle size={15} className="spin" /> : <KeyRound size={15} />}Set new password</button></div>
+    </form>
+  </div>;
+}
+
 function OverviewPage({ data, plannedBudget, actualSpent, allocated, received, available, remaining, isAdmin, events, onCreate, onEditBudget, onEdit, onViewEvents, onViewSig, onExport, onStatus }: { data: Overview; plannedBudget: number; actualSpent: number; allocated: number; received: number; available: number; remaining: number; isAdmin: boolean; events: Event[]; onCreate: () => void; onEditBudget: () => void; onEdit: (event: Event) => void; onViewEvents: () => void; onViewSig: (sig: Sig) => void; onExport: () => void; onStatus: (id: string, status: Status) => void }) {
   const fundingEvents = data.events.filter(event => event.approvalStatus === "approved");
   const fundingBudget = fundingEvents.reduce((sum, event) => sum + event.budget, 0);

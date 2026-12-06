@@ -4,7 +4,7 @@ A secure budget ledger for IET NITK. It tracks the institution-wide FY 2026–27
 
 ## Username and password access
 
-The workspace supports an administrator, an optional read-only viewer, and one account for each SIG. Account passwords are stored in Neon as unique-salt scrypt hashes, never as plaintext. `IET_SESSION_SECRET` remains a private server environment variable used to sign HTTP-only session cookies; all write permissions are enforced by the server.
+The workspace supports an administrator, an optional read-only viewer, and one account for each SIG. Account passwords are stored in Neon as unique-salt scrypt hashes, never as plaintext; admins can review account roles and reset passwords from the **Accounts** page, but cannot view existing passwords. Resetting a password invalidates that account's active sessions. `IET_SESSION_SECRET` remains a private server environment variable used to sign HTTP-only session cookies; all write permissions are enforced by the server.
 
 ## Neon PostgreSQL setup
 

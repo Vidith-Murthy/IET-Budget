@@ -12,7 +12,7 @@ const SESSION_SECONDS = 8 * 60 * 60;
 type Sig = (typeof SIGS)[number];
 type Status = (typeof STATUSES)[number];
 type Role = "admin" | "viewer" | "sig";
-type Session = { username: string; name: string; role: Role; sig?: Sig };
+type Session = { username: string; name: string; role: Role; sig?: Sig; sessionVersion: number };
 type SplitInput = { category: string; amount: number; spent: number };
 type EventInput = { id?: string; name: string; sig: Sig; date: string; venue: string; budget: number; splits: SplitInput[] };
 
@@ -62,9 +62,11 @@ async function initDatabase() {
       password_salt CHAR(32) NOT NULL,
       role VARCHAR(16) NOT NULL CHECK (role IN ('admin', 'viewer', 'sig')),
       sig VARCHAR(32),
+      session_version INTEGER NOT NULL DEFAULT 0,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       CHECK ((role = 'sig' AND sig IN ('Cipher', 'Rovisp', 'Torsion', 'Venture')) OR (role <> 'sig' AND sig IS NULL))
     )`);
+    await pool.query("ALTER TABLE iet_accounts ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 0");
     await pool.query("CREATE UNIQUE INDEX IF NOT EXISTS iet_accounts_sig_unique_idx ON iet_accounts (sig) WHERE role = 'sig'");
     await pool.query(`CREATE TABLE IF NOT EXISTS iet_sig_budgets (
       sig VARCHAR(32) PRIMARY KEY,
@@ -146,7 +148,7 @@ function clearSessionCookie(req: Request, res: Response) {
   res.clearCookie(COOKIE, { httpOnly: true, secure, sameSite: secure ? "none" : "lax", path: "/" });
 }
 async function issueSession(req: Request, res: Response, user: Session) {
-  const token = await new SignJWT({ username: user.username, name: user.name, role: user.role, ...(user.sig ? { sig: user.sig } : {}) })
+  const token = await new SignJWT({ username: user.username, name: user.name, role: user.role, sessionVersion: user.sessionVersion, ...(user.sig ? { sig: user.sig } : {}) })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuer("iet-nitk-budget")
     .setAudience("iet-nitk-budget-app")
@@ -162,12 +164,13 @@ async function readSession(req: Request): Promise<Session | null> {
   try {
     const { payload } = await jwtVerify(token, sessionKey(), { algorithms: ["HS256"], issuer: "iet-nitk-budget", audience: "iet-nitk-budget-app" });
     const username = typeof payload.username === "string" ? payload.username : typeof payload.email === "string" ? payload.email : null;
-    if (!username || typeof payload.name !== "string" || (payload.role !== "admin" && payload.role !== "viewer" && payload.role !== "sig")) return null;
+    const sessionVersion = payload.sessionVersion === undefined ? 0 : payload.sessionVersion;
+    if (!username || typeof payload.name !== "string" || !Number.isSafeInteger(sessionVersion) || (payload.role !== "admin" && payload.role !== "viewer" && payload.role !== "sig")) return null;
     if (payload.role === "sig") {
       if (typeof payload.sig !== "string" || !SIGS.includes(payload.sig as Sig)) return null;
-      return { username, name: payload.name, role: "sig", sig: payload.sig as Sig };
+      return { username, name: payload.name, role: "sig", sig: payload.sig as Sig, sessionVersion: sessionVersion as number };
     }
-    return { username, name: payload.name, role: payload.role };
+    return { username, name: payload.name, role: payload.role, sessionVersion: sessionVersion as number };
   } catch {
     return null;
   }
@@ -176,9 +179,12 @@ async function activeSession(req: Request): Promise<Session | null> {
   const user = await readSession(req);
   if (!user) return null;
   await initDatabase();
-  const [account] = await query("SELECT role, sig FROM iet_accounts WHERE username = ? LIMIT 1", [user.username]);
-  if (!account || account.role !== user.role || (user.role === "sig" && account.sig !== user.sig)) return null;
+  const [account] = await query("SELECT role, sig, session_version AS \"sessionVersion\" FROM iet_accounts WHERE username = ? LIMIT 1", [user.username]);
+  if (!account || account.role !== user.role || Number(account.sessionVersion) !== user.sessionVersion || (user.role === "sig" && account.sig !== user.sig)) return null;
   return user;
+}
+function sessionIdentity(user: Session) {
+  return { username: user.username, name: user.name, role: user.role, ...(user.sig ? { sig: user.sig } : {}) };
 }
 function sendError(res: Response, status: number, error: string) {
   res.status(status).json({ error });
@@ -324,27 +330,57 @@ export function registerIetRoutes(app: Express) {
     else previous.count += 1;
     try {
       await initDatabase();
-      const [account] = await query("SELECT username, password_hash AS hash, password_salt AS salt, role, sig FROM iet_accounts WHERE username = ? LIMIT 1", [username]);
+      const [account] = await query("SELECT username, password_hash AS hash, password_salt AS salt, role, sig, session_version AS \"sessionVersion\" FROM iet_accounts WHERE username = ? LIMIT 1", [username]);
       if (!account || !await passwordMatches(password, account.salt.trim(), account.hash.trim())) return sendError(res, 401, "Username or password is incorrect.");
       const role = account.role as Role;
       const sig = role === "sig" ? account.sig as Sig : undefined;
       if (!["admin", "viewer", "sig"].includes(role) || (role === "sig" && !SIGS.includes(sig!))) return sendError(res, 401, "Username or password is incorrect.");
       const name = role === "admin" ? "Budget administrator" : role === "viewer" ? "Budget viewer" : `${sig} team`;
-      const user: Session = { username: account.username, name, role, ...(sig ? { sig } : {}) };
+      const user: Session = { username: account.username, name, role, sessionVersion: Number(account.sessionVersion), ...(sig ? { sig } : {}) };
       await issueSession(req, res, user);
       adminAttempts.delete(attemptKey);
-      res.json({ user });
+      res.json({ user: sessionIdentity(user) });
     } catch (error) { sendError(res, 503, safeMessage(error)); }
   });
 
   app.get("/api/iet/auth/me", async (req, res) => {
     const user = await activeSession(req);
     if (!user) return sendError(res, 401, "Sign in to view the IET NITK budget workspace.");
-    res.set("Cache-Control", "no-store").json({ user });
+    res.set("Cache-Control", "no-store").json({ user: sessionIdentity(user) });
   });
   app.post("/api/iet/auth/logout", verifyOrigin, (req, res) => {
     clearSessionCookie(req, res);
     res.json({ success: true });
+  });
+
+  app.get("/api/iet/accounts", requireUser, requireAdmin, async (_req, res) => {
+    try {
+      await initDatabase();
+      const accounts = await query(`SELECT username, role, sig, created_at AS "createdAt"
+        FROM iet_accounts
+        ORDER BY CASE role WHEN 'admin' THEN 0 WHEN 'viewer' THEN 1 ELSE 2 END, sig ASC NULLS FIRST, username ASC`);
+      res.set("Cache-Control", "no-store").json({ accounts });
+    } catch (error) { sendError(res, 503, safeMessage(error)); }
+  });
+
+  app.patch("/api/iet/accounts/:username/password", requireUser, requireAdmin, verifyOrigin, async (req, res) => {
+    const username = accountUsername(req.params.username);
+    const password = req.body?.password;
+    if (!username || username.length > 120 || /\s/.test(username)) return sendError(res, 400, "Provide a valid account username.");
+    if (typeof password !== "string" || password.length < 12 || password.length > 256) {
+      return sendError(res, 400, "New passwords must be 12–256 characters.");
+    }
+    try {
+      await initDatabase();
+      const [account] = await query("SELECT username FROM iet_accounts WHERE username = ? LIMIT 1", [username]);
+      if (!account) return sendError(res, 404, "Account not found.");
+      const { salt, hash } = await passwordHash(password);
+      await execute(appPool(), "UPDATE iet_accounts SET password_hash = ?, password_salt = ?, session_version = session_version + 1 WHERE username = ?", [hash, salt, username]);
+      const user = (req as Request & { ietUser?: Session }).ietUser!;
+      const requiresLogin = username === user.username;
+      if (requiresLogin) clearSessionCookie(req, res);
+      res.json({ username, requiresLogin });
+    } catch (error) { sendError(res, 503, safeMessage(error)); }
   });
 
   app.get("/api/iet/overview", requireUser, async (_req, res) => {

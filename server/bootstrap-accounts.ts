@@ -66,6 +66,7 @@ async function bootstrap() {
       password_salt CHAR(32) NOT NULL,
       role VARCHAR(16) NOT NULL CHECK (role IN ('admin', 'viewer', 'sig')),
       sig VARCHAR(32),
+      session_version INTEGER NOT NULL DEFAULT 0,
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       CHECK ((role = 'sig' AND sig IN ('Cipher', 'Rovisp', 'Torsion', 'Venture')) OR (role <> 'sig' AND sig IS NULL))
     )`);
