@@ -1,4 +1,4 @@
-import { createHash, randomUUID, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
+import { randomBytes, randomUUID, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
 import { parse as parseCookieHeader } from "cookie";
 import type { Express, NextFunction, Request, Response } from "express";
 import { Pool } from "pg";
@@ -11,7 +11,8 @@ const CATEGORIES = ["Venue", "Equipment", "Travel", "Marketing"];
 const SESSION_SECONDS = 8 * 60 * 60;
 type Sig = (typeof SIGS)[number];
 type Status = (typeof STATUSES)[number];
-type Session = { username: string; name: string; role: "admin" };
+type Role = "admin" | "viewer" | "sig";
+type Session = { username: string; name: string; role: Role; sig?: Sig };
 type SplitInput = { category: string; amount: number; spent: number };
 type EventInput = { id?: string; name: string; sig: Sig; date: string; venue: string; budget: number; splits: SplitInput[] };
 
@@ -55,6 +56,16 @@ async function initDatabase() {
       amount NUMERIC(14,2) NOT NULL DEFAULT 0,
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )`);
+    await pool.query(`CREATE TABLE IF NOT EXISTS iet_accounts (
+      username VARCHAR(120) PRIMARY KEY,
+      password_hash CHAR(128) NOT NULL,
+      password_salt CHAR(32) NOT NULL,
+      role VARCHAR(16) NOT NULL CHECK (role IN ('admin', 'viewer', 'sig')),
+      sig VARCHAR(32),
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CHECK ((role = 'sig' AND sig IN ('Cipher', 'Rovisp', 'Torsion', 'Venture')) OR (role <> 'sig' AND sig IS NULL))
+    )`);
+    await pool.query("CREATE UNIQUE INDEX IF NOT EXISTS iet_accounts_sig_unique_idx ON iet_accounts (sig) WHERE role = 'sig'");
     await pool.query(`CREATE TABLE IF NOT EXISTS iet_sig_budgets (
       sig VARCHAR(32) PRIMARY KEY,
       allocated NUMERIC(14,2) NOT NULL DEFAULT 0,
@@ -68,10 +79,12 @@ async function initDatabase() {
       venue VARCHAR(180) NOT NULL DEFAULT '',
       budget NUMERIC(14,2) NOT NULL,
       status VARCHAR(24) NOT NULL DEFAULT 'processing',
+      approval_status VARCHAR(16) NOT NULL DEFAULT 'approved',
       created_by VARCHAR(320) NOT NULL DEFAULT '',
       created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )`);
+    await pool.query("ALTER TABLE iet_budget_events ADD COLUMN IF NOT EXISTS approval_status VARCHAR(16) NOT NULL DEFAULT 'approved'");
     await pool.query(`CREATE INDEX IF NOT EXISTS iet_events_sig_idx ON iet_budget_events (sig)`);
     await pool.query(`CREATE INDEX IF NOT EXISTS iet_events_date_idx ON iet_budget_events (event_date)`);
     await pool.query(`CREATE INDEX IF NOT EXISTS iet_events_status_idx ON iet_budget_events (status)`);
@@ -133,7 +146,7 @@ function clearSessionCookie(req: Request, res: Response) {
   res.clearCookie(COOKIE, { httpOnly: true, secure, sameSite: secure ? "none" : "lax", path: "/" });
 }
 async function issueSession(req: Request, res: Response, user: Session) {
-  const token = await new SignJWT({ username: user.username, name: user.name, role: user.role })
+  const token = await new SignJWT({ username: user.username, name: user.name, role: user.role, ...(user.sig ? { sig: user.sig } : {}) })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuer("iet-nitk-budget")
     .setAudience("iet-nitk-budget-app")
@@ -149,8 +162,12 @@ async function readSession(req: Request): Promise<Session | null> {
   try {
     const { payload } = await jwtVerify(token, sessionKey(), { algorithms: ["HS256"], issuer: "iet-nitk-budget", audience: "iet-nitk-budget-app" });
     const username = typeof payload.username === "string" ? payload.username : typeof payload.email === "string" ? payload.email : null;
-    if (!username || typeof payload.name !== "string" || payload.role !== "admin") return null;
-    return { username, name: payload.name, role: "admin" };
+    if (!username || typeof payload.name !== "string" || (payload.role !== "admin" && payload.role !== "viewer" && payload.role !== "sig")) return null;
+    if (payload.role === "sig") {
+      if (typeof payload.sig !== "string" || !SIGS.includes(payload.sig as Sig)) return null;
+      return { username, name: payload.name, role: "sig", sig: payload.sig as Sig };
+    }
+    return { username, name: payload.name, role: payload.role };
   } catch {
     return null;
   }
@@ -158,22 +175,26 @@ async function readSession(req: Request): Promise<Session | null> {
 async function activeSession(req: Request): Promise<Session | null> {
   const user = await readSession(req);
   if (!user) return null;
-  const administrator = adminConfiguration();
-  return administrator.enabled && user.username === administrator.username ? user : null;
+  await initDatabase();
+  const [account] = await query("SELECT role, sig FROM iet_accounts WHERE username = ? LIMIT 1", [user.username]);
+  if (!account || account.role !== user.role || (user.role === "sig" && account.sig !== user.sig)) return null;
+  return user;
 }
 function sendError(res: Response, status: number, error: string) {
   res.status(status).json({ error });
 }
-function adminConfiguration() {
-  const username = (process.env.IET_ADMIN_USERNAME || "").trim().toLowerCase();
-  const password = process.env.IET_ADMIN_PASSWORD || "";
-  const secret = process.env.IET_SESSION_SECRET || "";
-  return { username, password, enabled: username.length > 0 && username.length <= 120 && !/\s/.test(username) && password.length > 0 && password.length <= 256 && secret.length >= 32 };
-}
-function derivePassword(password: string, salt: string) {
+function derivePassword(password: string, salt: Buffer) {
   return new Promise<Buffer>((resolve, reject) => {
     scryptCallback(password, salt, 64, (error, derived) => error ? reject(error) : resolve(derived as Buffer));
   });
+}
+async function passwordHash(password: string, salt: Buffer = randomBytes(16)) {
+  return { salt: salt.toString("hex"), hash: (await derivePassword(password, salt)).toString("hex") };
+}
+async function passwordMatches(password: string, saltHex: string, hashHex: string) {
+  const actual = await derivePassword(password, Buffer.from(saltHex, "hex"));
+  const expected = Buffer.from(hashHex, "hex");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 function accountUsername(value: unknown) {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
@@ -215,7 +236,7 @@ async function getOverview() {
   const [settings, sigRows, eventRows, splitRows] = await Promise.all([
     query(`SELECT amount, (SELECT amount FROM iet_budget_settings WHERE setting_key = 'sample_data') AS "sampleData" FROM iet_budget_settings WHERE setting_key = 'total_budget' LIMIT 1`),
     query("SELECT sig, allocated FROM iet_sig_budgets"),
-    query(`SELECT id, sig, name, TO_CHAR(event_date, 'YYYY-MM-DD') AS date, venue, budget, status, created_by AS "createdBy" FROM iet_budget_events ORDER BY event_date ASC, created_at DESC`),
+    query(`SELECT id, sig, name, TO_CHAR(event_date, 'YYYY-MM-DD') AS date, venue, budget, status, approval_status AS "approvalStatus", created_by AS "createdBy" FROM iet_budget_events ORDER BY event_date ASC, created_at DESC`),
     query(`SELECT event_id AS "eventId", category, amount, spent FROM iet_event_splits ORDER BY id ASC`),
   ]);
   const splitsByEvent = new Map<string, SplitInput[]>();
@@ -226,7 +247,7 @@ async function getOverview() {
   }
   const events = eventRows.map(row => {
     const splits = splitsByEvent.get(row.id) ?? [];
-    return { ...row, budget: Number(row.budget), spent: splits.reduce((sum, split) => sum + split.spent, 0), status: STATUSES.includes(row.status as Status) ? row.status as Status : "processing", splits };
+    return { ...row, budget: Number(row.budget), spent: splits.reduce((sum, split) => sum + split.spent, 0), status: STATUSES.includes(row.status as Status) ? row.status as Status : "processing", approvalStatus: row.approvalStatus === "approved" ? "approved" : "pending", splits };
   });
   const sigs = SIGS.map(name => {
     const row = sigRows.find(item => item.sig === name);
@@ -236,7 +257,7 @@ async function getOverview() {
       allocated: Number(row?.allocated ?? 0),
       plannedBudget: sigEvents.reduce((sum, event) => sum + event.budget, 0),
       spent: sigEvents.reduce((sum, event) => sum + event.spent, 0),
-      received: sigEvents.filter(event => event.status === "received").reduce((sum, event) => sum + event.budget, 0),
+      received: sigEvents.filter(event => event.approvalStatus === "approved" && event.status === "received").reduce((sum, event) => sum + event.budget, 0),
       events: sigEvents.length,
     };
   });
@@ -281,12 +302,17 @@ function validateEvent(body: any): { value?: EventInput; error?: string } {
 }
 
 export function registerIetRoutes(app: Express) {
-  app.get("/api/iet/config", (_req, res) => {
-    res.set("Cache-Control", "no-store").json({ loginEnabled: adminConfiguration().enabled });
+  app.get("/api/iet/config", async (_req, res) => {
+    try {
+      await initDatabase();
+      const [result] = await query("SELECT COUNT(*) AS count FROM iet_accounts");
+      res.set("Cache-Control", "no-store").json({ loginEnabled: Number(result?.count ?? 0) > 0 });
+    } catch (error) {
+      sendError(res, 503, safeMessage(error));
+    }
   });
 
   app.post("/api/iet/auth/login", verifyOrigin, async (req, res) => {
-    const administrator = adminConfiguration();
     const username = accountUsername(req.body?.username);
     const password = typeof req.body?.password === "string" ? req.body.password : "";
     if (!username || username.length > 120 || /\s/.test(username) || password.length > 256) return sendError(res, 401, "Username or password is incorrect.");
@@ -297,16 +323,17 @@ export function registerIetRoutes(app: Express) {
     if (!previous || now - previous.firstAt >= 15 * 60_000) adminAttempts.set(attemptKey, { count: 1, firstAt: now });
     else previous.count += 1;
     try {
-      if (!administrator.enabled) return sendError(res, 503, "Username/password sign-in is not configured. Set the admin username, password and session secret on the server.");
-      const salt = createHash("sha256").update(process.env.IET_SESSION_SECRET || "").digest("hex").slice(0, 32);
-      const actual = await derivePassword(password, salt);
-      const expected = await derivePassword(administrator.password, salt);
-      const passwordMatches = timingSafeEqual(actual, expected);
-      if (username !== administrator.username || !passwordMatches) return sendError(res, 401, "Username or password is incorrect.");
-      const name = "Budget administrator";
-      await issueSession(req, res, { username, name, role: "admin" });
+      await initDatabase();
+      const [account] = await query("SELECT username, password_hash AS hash, password_salt AS salt, role, sig FROM iet_accounts WHERE username = ? LIMIT 1", [username]);
+      if (!account || !await passwordMatches(password, account.salt.trim(), account.hash.trim())) return sendError(res, 401, "Username or password is incorrect.");
+      const role = account.role as Role;
+      const sig = role === "sig" ? account.sig as Sig : undefined;
+      if (!["admin", "viewer", "sig"].includes(role) || (role === "sig" && !SIGS.includes(sig!))) return sendError(res, 401, "Username or password is incorrect.");
+      const name = role === "admin" ? "Budget administrator" : role === "viewer" ? "Budget viewer" : `${sig} team`;
+      const user: Session = { username: account.username, name, role, ...(sig ? { sig } : {}) };
+      await issueSession(req, res, user);
       adminAttempts.delete(attemptKey);
-      res.json({ user: { username, name, role: "admin" } });
+      res.json({ user });
     } catch (error) { sendError(res, 503, safeMessage(error)); }
   });
 
@@ -366,16 +393,32 @@ export function registerIetRoutes(app: Express) {
     } catch (error) { sendError(res, 503, safeMessage(error)); }
   });
 
-  app.post("/api/iet/events", requireUser, requireAdmin, verifyOrigin, async (req, res) => {
+  app.post("/api/iet/events", requireUser, verifyOrigin, async (req, res) => {
     const validation = validateEvent(req.body);
     if (!validation.value) return sendError(res, 400, validation.error || "Invalid event details.");
     const event = validation.value;
+    const user = (req as Request & { ietUser?: Session }).ietUser!;
+    if (user.role === "viewer") return sendError(res, 403, "View-only accounts cannot create or edit events.");
+    if (user.role === "sig" && event.sig !== user.sig) return sendError(res, 403, "SIG accounts can only submit events for their own SIG.");
+    if (user.role === "sig" && event.splits.some(split => split.spent !== 0)) return sendError(res, 400, "Actual spending can only be recorded by an administrator after approval.");
     try {
       await initDatabase();
       const id = event.id || randomUUID();
       const connection = await appPool().connect();
       try {
         await connection.query("BEGIN");
+        let existing: any[] = [];
+        if (event.id) {
+          existing = (await execute(connection, "SELECT id, sig, created_by AS \"createdBy\", approval_status AS \"approvalStatus\" FROM iet_budget_events WHERE id = ? LIMIT 1 FOR UPDATE", [id])).rows as any[];
+          if (!existing.length) {
+            await connection.query("ROLLBACK");
+            return sendError(res, 404, "That event could not be found.");
+          }
+          if (user.role === "sig" && (existing[0].createdBy !== user.username || existing[0].approvalStatus !== "pending" || existing[0].sig !== user.sig)) {
+            await connection.query("ROLLBACK");
+            return sendError(res, 403, "SIG accounts can only edit their own events while awaiting admin approval.");
+          }
+        }
         const budgets = (await execute(connection, "SELECT allocated FROM iet_sig_budgets WHERE sig = ? LIMIT 1 FOR UPDATE", [event.sig])).rows;
         const current = (await execute(connection, `SELECT COALESCE(SUM(s.spent), 0) AS spent
           FROM iet_budget_events e
@@ -388,16 +431,11 @@ export function registerIetRoutes(app: Express) {
           return sendError(res, 400, `${event.sig} has only ${Math.max(0, availableForSpend)} available for actual spending.`);
         }
         if (event.id) {
-          const found = (await execute(connection, "SELECT id FROM iet_budget_events WHERE id = ? LIMIT 1", [id])).rows;
-          if (!(found as any[]).length) {
-            await connection.query("ROLLBACK");
-            return sendError(res, 404, "That event could not be found.");
-          }
           await execute(connection, "UPDATE iet_budget_events SET sig = ?, name = ?, event_date = ?, venue = ?, budget = ? WHERE id = ?", [event.sig, event.name, event.date, event.venue, event.budget, id]);
           await execute(connection, "DELETE FROM iet_event_splits WHERE event_id = ?", [id]);
         } else {
-          const user = (req as Request & { ietUser?: Session }).ietUser!;
-          await execute(connection, "INSERT INTO iet_budget_events (id, sig, name, event_date, venue, budget, status, created_by) VALUES (?, ?, ?, ?, ?, ?, 'processing', ?)", [id, event.sig, event.name, event.date, event.venue, event.budget, user.username]);
+          const approvalStatus = user.role === "admin" ? "approved" : "pending";
+          await execute(connection, "INSERT INTO iet_budget_events (id, sig, name, event_date, venue, budget, status, approval_status, created_by) VALUES (?, ?, ?, ?, ?, ?, 'processing', ?, ?)", [id, event.sig, event.name, event.date, event.venue, event.budget, approvalStatus, user.username]);
         }
         for (const split of event.splits) await execute(connection, "INSERT INTO iet_event_splits (event_id, category, amount, spent) VALUES (?, ?, ?, ?)", [id, split.category, split.amount, split.spent]);
         await execute(connection, "UPDATE iet_budget_settings SET amount = 0 WHERE setting_key = 'sample_data'");
@@ -413,19 +451,35 @@ export function registerIetRoutes(app: Express) {
     if (!STATUSES.includes(status)) return sendError(res, 400, "Choose Event Approved, Bills submitted or Reimbursed.");
     try {
       await initDatabase();
-      const found = await query("SELECT id FROM iet_budget_events WHERE id = ? LIMIT 1", [req.params.id]);
+      const found = await query("SELECT id, approval_status AS \"approvalStatus\" FROM iet_budget_events WHERE id = ? LIMIT 1", [req.params.id]);
       if (!found.length) return sendError(res, 404, "Event not found.");
+      if (found[0].approvalStatus !== "approved") return sendError(res, 409, "Approve the SIG submission before updating its funding status.");
       await execute(appPool(), "UPDATE iet_budget_events SET status = ? WHERE id = ?", [status, req.params.id]);
       await execute(appPool(), "UPDATE iet_budget_settings SET amount = 0 WHERE setting_key = 'sample_data'");
       res.json(await getOverview());
     } catch (error) { sendError(res, 503, safeMessage(error)); }
   });
 
-  app.delete("/api/iet/events/:id", requireUser, requireAdmin, verifyOrigin, async (req, res) => {
+  app.patch("/api/iet/events/:id/approval", requireUser, requireAdmin, verifyOrigin, async (req, res) => {
+    const approvalStatus = req.body?.approvalStatus;
+    if (approvalStatus !== "approved") return sendError(res, 400, "Approval status must be approved.");
     try {
       await initDatabase();
-      const result = await execute(appPool(), "DELETE FROM iet_budget_events WHERE id = ?", [req.params.id]);
+      const result = await execute(appPool(), "UPDATE iet_budget_events SET approval_status = ?, status = CASE WHEN approval_status = 'pending' THEN 'approved' ELSE status END WHERE id = ?", [approvalStatus, req.params.id]);
       if (!result.rowCount) return sendError(res, 404, "Event not found.");
+      res.json(await getOverview());
+    } catch (error) { sendError(res, 503, safeMessage(error)); }
+  });
+
+  app.delete("/api/iet/events/:id", requireUser, verifyOrigin, async (req, res) => {
+    try {
+      await initDatabase();
+      const user = (req as Request & { ietUser?: Session }).ietUser!;
+      if (user.role === "viewer") return sendError(res, 403, "View-only accounts cannot delete events.");
+      const result = user.role === "admin"
+        ? await execute(appPool(), "DELETE FROM iet_budget_events WHERE id = ?", [req.params.id])
+        : await execute(appPool(), "DELETE FROM iet_budget_events WHERE id = ? AND sig = ? AND created_by = ? AND approval_status = 'pending'", [req.params.id, user.sig, user.username]);
+      if (!result.rowCount) return sendError(res, user.role === "admin" ? 404 : 403, user.role === "admin" ? "Event not found." : "SIG accounts can only delete their own events while awaiting admin approval.");
       await execute(appPool(), "UPDATE iet_budget_settings SET amount = 0 WHERE setting_key = 'sample_data'");
       res.json(await getOverview());
     } catch (error) { sendError(res, 503, safeMessage(error)); }
